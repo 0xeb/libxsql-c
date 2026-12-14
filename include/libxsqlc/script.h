@@ -13,6 +13,7 @@
 #define XSQLC_SCRIPT_H
 
 #include <libxsqlc/common.h>
+#include <libxsqlc/statement_extensions.h>
 #include <libxsqlc/status.h>
 
 #include <stdbool.h>
@@ -20,6 +21,7 @@
 
 // Forward-declared so this header never pulls in <libxsqlc/database.h>.
 struct xsql_db;
+struct xsql_param;
 
 #ifdef __cplusplus
 extern "C" {
@@ -60,6 +62,15 @@ typedef struct xsql_script_opts {
     // its x64 tail padding. A statement that trips the deadline comes back with
     // xsql_script_statement timed_out/partial set and a warning.
     int    timeout_ms;
+    // ABI-growth fields for bound single-statement execution (`xsql.bound-query.v1`):
+    // read only when struct_size covers them. `parameters` comes first so every
+    // new field starts strictly past the legacy structure's x64 tail padding.
+    // When has_parameters is true, `parameters[0..parameter_count)` are bound to
+    // one safe non-PRAGMA statement (continue_on_error and streaming are rejected).
+    const struct xsql_param *parameters;
+    bool                     has_parameters;
+    size_t                   parameter_count;
+    const char              *expected_source;
 } xsql_script_opts;
 
 // ---------------------------------------------------------------------------
@@ -106,6 +117,15 @@ XSQL_API int  xsql_stmt_out_add_column(xsql_script_statement *out, const char *n
 XSQL_API int  xsql_stmt_out_add_row(xsql_script_statement *out,
                                     const char *const *cells, size_t ncells,
                                     const unsigned char *nulls, size_t nnulls);
+// Validate and attach/replace one provider extension namespace on `out`.
+XSQL_API int  xsql_stmt_out_set_extension_json(xsql_script_statement *out,
+                                               const char *name,
+                                               const char *json_object,
+                                               char **out_error);
+// Mutable access to `out`'s extensions bag (allocating it on first use; NULL on
+// OOM or NULL out). Useful with xsql_adopt_frozen_extensions().
+XSQL_API xsql_statement_extensions *
+xsql_stmt_out_extensions(xsql_script_statement *out);
 
 // Generic multi-statement runner: split `script`, invoke `exec` per statement, and
 // aggregate into *out (release with xsql_script_result_free()). `opts` may be
@@ -195,6 +215,9 @@ XSQL_API const char *xsql_script_statement_cell(const xsql_script_statement *s,
                                                 size_t row, size_t col);
 XSQL_API bool xsql_script_statement_cell_is_null(const xsql_script_statement *s,
                                                  size_t row, size_t col);
+// Borrowed provider extensions attached to `s` (NULL when none were attached).
+XSQL_API const xsql_statement_extensions *
+xsql_script_statement_extensions(const xsql_script_statement *s);
 
 // Rebuild an envelope from the canonical JSON produced by
 // xsql_script_result_to_json (the inverse). Tolerant of missing/extra fields; on

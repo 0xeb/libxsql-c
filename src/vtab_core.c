@@ -662,7 +662,13 @@ bool xsqlc_like_constraint_has_usable_prefix(sqlite3_index_info *info, int i) {
         return false;
     }
     char c0 = (char)text[0];
-    return c0 != '\0' && c0 != '%' && c0 != '_' && c0 != '\\';
+    if (c0 == '\0') {
+        return false;
+    }
+    if (info->aConstraint[i].op == SQLITE_INDEX_CONSTRAINT_GLOB) {
+        return c0 != '*' && c0 != '?' && c0 != '[';
+    }
+    return c0 != '%' && c0 != '_' && c0 != '\\';
 }
 
 int xsqlc_constraint_sqlite_op(xsql_constraint_op op) {

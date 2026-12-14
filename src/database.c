@@ -105,9 +105,18 @@ static xsqlc_write_surface *find_write_surface(
 static int xsqlc_write_surface_authorizer(void *pArg, int action, const char *a1,
                                           const char *a2, const char *db_name,
                                           const char *trigger) {
-    (void)trigger;
     struct xsql_db *db = (struct xsql_db *)pArg;
-    if (!db || !a1) {
+    if (!db) {
+        return SQLITE_OK;
+    }
+    if (db->active_inspection) {
+        int irc = xsqlc_inspection_authorize(db->active_inspection, action, a1,
+                                             a2, db_name, trigger);
+        if (irc != SQLITE_OK) {
+            return irc;
+        }
+    }
+    if (!a1) {
         return SQLITE_OK;
     }
     const char *schema = (db_name && db_name[0] != '\0') ? db_name : "main";
@@ -323,19 +332,7 @@ int xsql_open(const char *path, xsql_db **out) {
     if (!db) {
         return XSQL_NO_MEMORY;
     }
-    db->db = NULL;
-    db->last_error = NULL;
-    db->write_surfaces = NULL;
-    db->write_surface_count = 0;
-    db->write_surface_cap = 0;
-    db->preparing_drop = false;
-    db->preparing_drop_index = 0;
-    db->registry_next = NULL;
-    db->cached_bindings = NULL;
-    db->cached_binding_count = 0;
-    db->cached_binding_cap = 0;
-    db->active_query = NULL;
-    db->vtab_write_count = 0;
+    memset(db, 0, sizeof(*db));
 
     int rc = sqlite3_open(path, &db->db);
     if (rc != SQLITE_OK) {
@@ -586,4 +583,36 @@ const char *xsql_db_errmsg(const xsql_db *db) {
 
 struct sqlite3 *xsql_db_handle(xsql_db *db) {
     return db ? db->db : NULL;
+}
+
+int xsql_db_register_sqlite_module(xsql_db *db, const char *name,
+                                   const struct sqlite3_module *module,
+                                   void *user, void (*destroy)(void *)) {
+    if (!db || !db->db) {
+        if (db) {
+            xsqlc_str_set(&db->last_error, "Database not open");
+        }
+        if (destroy) {
+            destroy(user);
+        }
+        return XSQL_ERROR;
+    }
+    if (!name || name[0] == '\0' || !module || !module->xConnect) {
+        xsqlc_str_set(&db->last_error, "Invalid SQLite module registration");
+        if (destroy) {
+            destroy(user);
+        }
+        return XSQL_MISUSE;
+    }
+    int rc = sqlite3_create_module_v2(db->db, name, module, user, destroy);
+    if (rc != SQLITE_OK) {
+        xsqlc_str_set(&db->last_error, sqlite3_errmsg(db->db));
+    } else {
+        xsqlc_str_set(&db->last_error, NULL);
+    }
+    return rc;
+}
+
+void xsql_db_note_vtab_write(xsql_db *db, bool counts_as_write) {
+    xsqlc_note_vtab_write(db, counts_as_write);
 }

@@ -16,6 +16,11 @@
 #include <stdbool.h>
 #include <stddef.h>
 
+struct xsqlc_jval;
+
+// Parse a permissive JSON boolean flag (bool | number!=0 | "1" | "true").
+bool xsqlc_json_read_flag(const struct xsqlc_jval *obj, const char *key);
+
 // ---------------------------------------------------------------------------
 // json_parse.c — POST /query request-body resolution (fixed schema)
 // ---------------------------------------------------------------------------

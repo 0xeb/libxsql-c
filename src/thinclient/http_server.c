@@ -36,15 +36,23 @@
 #include "internal/internal.h"
 #include "internal/strbuf.h"
 #include "internal/json.h"
+#include "internal/statement_sql.h"
 #include "internal/thread_shim.h"
+#include "libxsqlc/bound_query.h"
 #include "libxsqlc/format.h"
 #include "libxsqlc/script.h"
 
 #include <errno.h>
 #include <limits.h>
+#include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+
+int xsqlc_decode_query_parameters_jval(const xsqlc_jval *arr,
+                                       xsql_param **out_params,
+                                       size_t *out_count,
+                                       char **out_error);
 
 #if defined(_WIN32)
 #  ifndef WIN32_LEAN_AND_MEAN
@@ -142,6 +150,147 @@ struct xsql_http_response {
 struct xsql_http_status_out {
     char *json;  // heap; the object to merge-patch
 };
+
+typedef struct buffered_header {
+    char *name;
+    char *value;
+} buffered_header;
+
+struct xsql_http_buffered_response {
+    int              status;
+    char            *body;
+    size_t           body_len;
+    char            *content_type;
+    buffered_header *headers;
+    size_t           header_count;
+    size_t           header_cap;
+};
+
+void xsql_http_buffered_response_set_status(xsql_http_buffered_response *out,
+                                            int status) {
+    if (out) {
+        out->status = status;
+    }
+}
+
+static bool has_crlf(const char *s) {
+    if (!s) {
+        return false;
+    }
+    for (const char *p = s; *p; ++p) {
+        if (*p == '\r' || *p == '\n') {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool valid_header_name(const char *s) {
+    if (!s || !s[0]) {
+        return false;
+    }
+    for (const char *p = s; *p; ++p) {
+        unsigned char c = (unsigned char)*p;
+        if (c <= 0x20 || c >= 0x7F || c == ':') {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool ascii_ieq(const char *a, const char *b) {
+    if (!a || !b) {
+        return false;
+    }
+    while (*a && *b) {
+        unsigned char ca = (unsigned char)*a++;
+        unsigned char cb = (unsigned char)*b++;
+        if (ca >= 'A' && ca <= 'Z') ca = (unsigned char)(ca - 'A' + 'a');
+        if (cb >= 'A' && cb <= 'Z') cb = (unsigned char)(cb - 'A' + 'a');
+        if (ca != cb) {
+            return false;
+        }
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+void xsql_http_buffered_response_set_body(xsql_http_buffered_response *out,
+                                          const char *body, size_t len,
+                                          const char *content_type) {
+    if (!out || (len != 0 && !body) || len == SIZE_MAX) {
+        return;
+    }
+    if (content_type && has_crlf(content_type)) {
+        return;
+    }
+    char *copy = (char *)xsqlc_malloc(len + 1);
+    if (!copy) {
+        return;
+    }
+    if (len && body) {
+        memcpy(copy, body, len);
+    }
+    copy[len] = '\0';
+    xsqlc_free(out->body);
+    out->body = copy;
+    out->body_len = len;
+    if (content_type) {
+        xsqlc_str_set(&out->content_type, content_type);
+    }
+}
+
+void xsql_http_buffered_response_set_header(xsql_http_buffered_response *out,
+                                            const char *name,
+                                            const char *value) {
+    if (!out || !valid_header_name(name) || !value || has_crlf(value)) {
+        return;
+    }
+    if (ascii_ieq(name, "Content-Length")) {
+        return;
+    }
+    if (ascii_ieq(name, "Content-Type")) {
+        xsqlc_str_set(&out->content_type, value);
+        return;
+    }
+    for (size_t i = 0; i < out->header_count; ++i) {
+        if (ascii_ieq(out->headers[i].name, name)) {
+            xsqlc_str_set(&out->headers[i].value, value);
+            return;
+        }
+    }
+    if (out->header_count == out->header_cap) {
+        size_t ncap = out->header_cap ? out->header_cap * 2 : 4;
+        buffered_header *grown = (buffered_header *)xsqlc_realloc(
+            out->headers, ncap * sizeof(*grown));
+        if (!grown) {
+            return;
+        }
+        out->headers = grown;
+        out->header_cap = ncap;
+    }
+    char *nd = xsqlc_strdup(name);
+    char *vd = xsqlc_strdup(value);
+    if (!nd || !vd) {
+        xsqlc_free(nd);
+        xsqlc_free(vd);
+        return;
+    }
+    out->headers[out->header_count].name = nd;
+    out->headers[out->header_count].value = vd;
+    out->header_count++;
+}
+
+static void buffered_response_free(xsql_http_buffered_response *r) {
+    if (!r) return;
+    xsqlc_free(r->body);
+    xsqlc_free(r->content_type);
+    for (size_t i = 0; i < r->header_count; ++i) {
+        xsqlc_free(r->headers[i].name);
+        xsqlc_free(r->headers[i].value);
+    }
+    xsqlc_free(r->headers);
+    memset(r, 0, sizeof(*r));
+}
 
 void xsql_http_response_set_body(xsql_http_response *out, const char *body,
                                  size_t len, const char *content_type) {
@@ -296,12 +445,17 @@ struct xsql_http_server {
     bool use_queue;
     bool serialize_requests;
     size_t max_request_body_bytes;  // 0 => XSQLC_HTTP_MAX_BODY_BYTES
+    bool bound_parameters;
+    bool expected_source;
+    xsql_http_prepare_buffered_recovery_fn prepare_buffered_response_recovery;
+    void                                  *prepare_buffered_response_recovery_user;
 
     // Runtime.
     struct mg_context *ctx;      // NULL when stopped
     int                port;     // bound port (0 when stopped)
     bool               running;
     xsqlc_mtx         *state_mtx;
+    xsqlc_mtx         *lifecycle_mtx;  // serializes start() and stop()
 
     // Command queue.
     xsqlc_mtx              *queue_mtx;
@@ -786,6 +940,83 @@ static void send_json_err(struct mg_connection *conn, int status,
     }
 }
 
+static void send_json_coded_err(struct mg_connection *conn, int status,
+                                const char *code, const char *msg) {
+    xsqlc_strbuf sb;
+    xsqlc_sb_init(&sb);
+    xsqlc_sb_append(&sb, "{\"success\":false,\"code\":");
+    xsqlc_json_append_string(&sb, code ? code : "error",
+                             code ? strlen(code) : 5);
+    xsqlc_sb_append(&sb, ",\"error\":");
+    xsqlc_json_append_string(&sb, msg ? msg : "error", msg ? strlen(msg) : 5);
+    xsqlc_sb_putc(&sb, '}');
+    if (!xsqlc_sb_oom(&sb)) {
+        send_json(conn, status, xsqlc_sb_cstr(&sb));
+    } else {
+        send_json(conn, status, "{\"success\":false,\"error\":\"error\"}");
+    }
+    xsqlc_sb_free(&sb);
+}
+
+static void send_buffered_response(struct mg_connection *conn,
+                                   const xsql_http_buffered_response *r) {
+    int status = r->status > 0 ? r->status : 200;
+    const char *reason = mg_get_response_code_text(conn, status);
+    const char *ctype =
+        (r->content_type && !has_crlf(r->content_type)) ? r->content_type
+                                                        : "application/json";
+    xsqlc_strbuf hdr;
+    xsqlc_sb_init(&hdr);
+    xsqlc_sb_printf(&hdr,
+                    "HTTP/1.1 %d %s\r\n"
+                    "Content-Type: %s\r\n"
+                    "Content-Length: %zu\r\n",
+                    status, reason ? reason : "", ctype, r->body_len);
+    for (size_t i = 0; i < r->header_count; ++i) {
+        const char *hn = r->headers[i].name;
+        const char *hv = r->headers[i].value;
+        if (!valid_header_name(hn) || !hv || has_crlf(hv) ||
+            ascii_ieq(hn, "Content-Type") ||
+            ascii_ieq(hn, "Content-Length")) {
+            continue;
+        }
+        xsqlc_sb_append(&hdr, hn);
+        xsqlc_sb_append_len(&hdr, ": ", 2);
+        xsqlc_sb_append(&hdr, hv);
+        xsqlc_sb_append_len(&hdr, "\r\n", 2);
+    }
+    xsqlc_sb_append_len(&hdr, "\r\n", 2);
+    if (!xsqlc_sb_oom(&hdr)) {
+        mg_write(conn, xsqlc_sb_cstr(&hdr), hdr.len);
+        if (r->body_len && r->body) {
+            mg_write(conn, r->body, r->body_len);
+        }
+    } else {
+        static const char k_oom_resp[] =
+            "HTTP/1.1 500 Internal Server Error\r\n"
+            "Content-Type: application/json\r\n"
+            "Content-Length: 41\r\n"
+            "\r\n"
+            "{\"success\":false,\"error\":\"Out of memory\"}";
+        mg_write(conn, k_oom_resp, sizeof(k_oom_resp) - 1);
+    }
+    xsqlc_sb_free(&hdr);
+}
+
+static bool script_result_elapsed_finite(const xsql_script_result *r) {
+    if (!r || !isfinite(xsql_script_result_elapsed_ms_total(r))) {
+        return false;
+    }
+    size_t n = xsql_script_result_count(r);
+    for (size_t i = 0; i < n; ++i) {
+        const xsql_script_statement *st = xsql_script_result_statement(r, i);
+        if (st && !isfinite(xsql_script_statement_elapsed_ms(st))) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static void send_formatted(struct mg_connection *conn,
                            const xsql_script_result *r, const char *format,
                            bool include_sql) {
@@ -944,6 +1175,19 @@ static void handle_status(xsql_http_server *s, struct mg_connection *conn) {
                 final_json = merged;
             }
             xsqlc_free(out.json);
+        }
+    }
+    {
+        const char *proto_patch =
+            (s->bound_parameters && s->script_executor)
+                ? "{\"query_protocols\":[\"" XSQL_BOUND_QUERY_PROTOCOL "\"]}"
+                : "{\"query_protocols\":[]}";
+        char *with_protos = NULL;
+        if (xsqlc_status_merge_patch(final_json, proto_patch, &with_protos) ==
+                XSQL_OK &&
+            with_protos) {
+            xsqlc_free(final_json);
+            final_json = with_protos;
         }
     }
     send_json(conn, 200, final_json);
@@ -1160,6 +1404,69 @@ static void stream_query(xsql_http_server *s, struct mg_connection *conn,
 #endif
 }
 
+static bool is_allowed_bound_key(const char *k) {
+    return strcmp(k, "protocol") == 0 || strcmp(k, "sql") == 0 ||
+           strcmp(k, "params") == 0 || strcmp(k, "expected_source") == 0 ||
+           strcmp(k, "include_sql") == 0 || strcmp(k, "continue_on_error") == 0;
+}
+
+static bool send_formatted_bound_or_plain(
+    struct mg_connection *conn, const xsql_script_result *r,
+    const char *format, bool include_sql, bool bound,
+    const char **out_err) {
+    *out_err = NULL;
+    if (bound && !script_result_elapsed_finite(r)) {
+        *out_err = "Bound query result has non-finite elapsed time";
+        return false;
+    }
+    char *out = NULL;
+    const char *ctype = "application/json";
+    if (strcmp(format, "text") == 0) {
+        out = xsql_script_result_to_text(r);
+        ctype = "text/plain";
+    } else if (strcmp(format, "csv") == 0) {
+        out = xsql_script_result_to_csv(r);
+        ctype = "text/csv";
+    } else if (strcmp(format, "tsv") == 0) {
+        out = xsql_script_result_to_tsv(r);
+        ctype = "text/tab-separated-values";
+    } else if (strcmp(format, "jsonl") == 0) {
+        out = xsql_script_result_to_jsonl(r);
+        ctype = "application/x-ndjson";
+    } else {
+        out = xsql_script_result_to_json(r, include_sql);
+        ctype = "application/json";
+    }
+    if (!out) {
+        *out_err = "Out of memory";
+        return false;
+    }
+    if (bound) {
+        size_t len = strlen(out);
+        if (len == 0 || out[len - 1] != '}') {
+            xsqlc_free(out);
+            *out_err = "Bound query formatter produced invalid JSON envelope";
+            return false;
+        }
+        const char *suffix =
+            ",\"request_protocol\":\"" XSQL_BOUND_QUERY_PROTOCOL "\"}";
+        size_t slen = strlen(suffix);
+        char *grown = (char *)xsqlc_malloc(len - 1 + slen + 1);
+        if (!grown) {
+            xsqlc_free(out);
+            *out_err = "Out of memory";
+            return false;
+        }
+        memcpy(grown, out, len - 1);
+        memcpy(grown + len - 1, suffix, slen + 1);
+        xsqlc_free(out);
+        out = grown;
+    }
+    send_response(conn, 200, ctype, out, strlen(out));
+    xsqlc_free(out);
+    return true;
+}
+
 static void handle_query(xsql_http_server *s, struct mg_connection *conn,
                           const struct mg_request_info *ri) {
     struct request_cancel request_cancel;
@@ -1241,31 +1548,186 @@ static void handle_query(xsql_http_server *s, struct mg_connection *conn,
         }
     }
 
-    // Resolve SQL + JSON-body flags.
+    // Resolve SQL + JSON-body flags (+ optional bound-query protocol).
     const char *ctype_hdr = mg_get_header(conn, "Content-Type");
     bool declared_json = ctype_hdr && strstr(ctype_hdr, "application/json");
     char *sql = NULL;
     bool json_coe = false, json_incl = false;
-    xsqlc_qbody_status qb =
-        xsqlc_resolve_query_body(body, declared_json, &sql, &json_coe, &json_incl);
-    xsqlc_free(body);
-    if (qb == XSQLC_QBODY_MALFORMED) {
-        send_json_err(conn, 400, "malformed JSON request body");
-        if (gate_held) {
-            gate_release(s);
+    bool is_bound = false;
+    xsql_param *bound_params = NULL;
+    size_t bound_param_count = 0;
+    char *expected_source = NULL;
+
+    // Inspect JSON body first for bound-query protocol keys.
+    {
+        const char *trimmed = body;
+        while (*trimmed == ' ' || *trimmed == '\t' || *trimmed == '\r' ||
+               *trimmed == '\n') {
+            ++trimmed;
         }
-        return;
-    }
-    if (qb == XSQLC_QBODY_MISSING_SQL) {
-        send_json_err(conn, 400,
-                      "JSON request body must be an object with a string \"sql\"");
-        if (gate_held) {
-            gate_release(s);
+        if (declared_json || *trimmed == '{') {
+            xsqlc_jval *jbody = xsqlc_json_parse(body);
+            if (jbody && jbody->type == XSQLC_JOBJ) {
+                const xsqlc_jval *jproto = xsqlc_json_member(jbody, "protocol");
+                const xsqlc_jval *jparams = xsqlc_json_member(jbody, "params");
+                const xsqlc_jval *jsrc =
+                    xsqlc_json_member(jbody, "expected_source");
+                if (jproto || jparams || jsrc) {
+                    const xsqlc_jval *jsql = xsqlc_json_member(jbody, "sql");
+                    if (!jsql || jsql->type != XSQLC_JSTR || !jproto ||
+                        jproto->type != XSQLC_JSTR ||
+                        strcmp(jproto->str ? jproto->str : "",
+                               XSQL_BOUND_QUERY_PROTOCOL) != 0 ||
+                        !jparams) {
+                        xsqlc_json_free(jbody);
+                        xsqlc_free(body);
+                        send_json_coded_err(
+                            conn, 400, "invalid_query_request",
+                            "Require supported protocol, sql, and params");
+                        if (gate_held) gate_release(s);
+                        return;
+                    }
+                    for (size_t i = 0; i < jbody->nmembers; ++i) {
+                        if (!is_allowed_bound_key(jbody->keys[i])) {
+                            xsqlc_json_free(jbody);
+                            xsqlc_free(body);
+                            send_json_coded_err(
+                                conn, 400, "invalid_query_request",
+                                "Unknown bound-query request field");
+                            if (gate_held) gate_release(s);
+                            return;
+                        }
+                    }
+                    if (!s->bound_parameters || !s->script_executor) {
+                        xsqlc_json_free(jbody);
+                        xsqlc_free(body);
+                        send_json_coded_err(
+                            conn, 422, "binding_not_supported",
+                            "Executor does not support bound queries");
+                        if (gate_held) gate_release(s);
+                        return;
+                    }
+                    if (strcmp(format, "json") != 0 ||
+                        mg_get_header(conn, "X-XSQL-Stream") != NULL) {
+                        xsqlc_json_free(jbody);
+                        xsqlc_free(body);
+                        send_json_coded_err(
+                            conn, 400, "invalid_query_request",
+                            "Bound queries require buffered JSON");
+                        if (gate_held) gate_release(s);
+                        return;
+                    }
+                    if (jsrc) {
+                        if (!s->expected_source) {
+                            xsqlc_json_free(jbody);
+                            xsqlc_free(body);
+                            send_json_coded_err(
+                                conn, 422, "context_not_supported",
+                                "Executor does not support expected source context");
+                            if (gate_held) gate_release(s);
+                            return;
+                        }
+                        if (jsrc->type != XSQLC_JSTR || jsrc->strlen == 0 ||
+                            !jsrc->str ||
+                            memchr(jsrc->str, '\0', jsrc->strlen) != NULL) {
+                            xsqlc_json_free(jbody);
+                            xsqlc_free(body);
+                            send_json_coded_err(
+                                conn, 400, "invalid_query_request",
+                                "Expected source must be a nonempty opaque string");
+                            if (gate_held) gate_release(s);
+                            return;
+                        }
+                        expected_source = xsqlc_strdup(jsrc->str);
+                        if (!expected_source) {
+                            xsqlc_json_free(jbody);
+                            xsqlc_free(body);
+                            send_json_err(conn, 500, "Out of memory");
+                            if (gate_held) gate_release(s);
+                            return;
+                        }
+                    }
+                    char preflight_err[256];
+                    preflight_err[0] = '\0';
+                    char *checked_sql = NULL;
+                    int prc = xsqlc_collect_safe_prepared_statement(
+                        jsql->str ? jsql->str : "", jsql->strlen, &checked_sql,
+                        NULL, NULL, preflight_err, sizeof(preflight_err));
+                    if (prc != XSQL_OK) {
+                        xsqlc_json_free(jbody);
+                        xsqlc_free(body);
+                        xsqlc_free(expected_source);
+                        send_json_coded_err(conn, 400, "invalid_query_request",
+                                            preflight_err[0]
+                                                ? preflight_err
+                                                : "Invalid bound SQL");
+                        if (gate_held) gate_release(s);
+                        return;
+                    }
+                    xsqlc_free(checked_sql);
+
+                    char *perr = NULL;
+                    int drc = xsqlc_decode_query_parameters_jval(
+                        jparams, &bound_params, &bound_param_count, &perr);
+                    if (drc != XSQL_OK) {
+                        xsqlc_json_free(jbody);
+                        xsqlc_free(body);
+                        xsqlc_free(expected_source);
+                        send_json_coded_err(
+                            conn, 400, "invalid_query_request",
+                            perr ? perr : "Invalid bound query parameters");
+                        xsqlc_free(perr);
+                        if (gate_held) gate_release(s);
+                        return;
+                    }
+                    xsqlc_free(perr);
+                    sql = xsqlc_strdup(jsql->str ? jsql->str : "");
+                    if (!sql) {
+                        xsqlc_json_free(jbody);
+                        xsqlc_free(body);
+                        xsqlc_free(expected_source);
+                        xsql_free_query_parameters(bound_params,
+                                                   bound_param_count);
+                        send_json_err(conn, 500, "Out of memory");
+                        if (gate_held) gate_release(s);
+                        return;
+                    }
+                    json_coe = xsqlc_json_read_flag(jbody, "continue_on_error");
+                    json_incl = xsqlc_json_read_flag(jbody, "include_sql");
+                    is_bound = true;
+                }
+            }
+            xsqlc_json_free(jbody);
         }
-        return;
     }
+
+    if (!is_bound) {
+        xsqlc_qbody_status qb = xsqlc_resolve_query_body(
+            body, declared_json, &sql, &json_coe, &json_incl);
+        xsqlc_free(body);
+        if (qb == XSQLC_QBODY_MALFORMED) {
+            send_json_err(conn, 400, "malformed JSON request body");
+            if (gate_held) {
+                gate_release(s);
+            }
+            return;
+        }
+        if (qb == XSQLC_QBODY_MISSING_SQL) {
+            send_json_err(conn, 400,
+                          "JSON request body must be an object with a string \"sql\"");
+            if (gate_held) {
+                gate_release(s);
+            }
+            return;
+        }
+    } else {
+        xsqlc_free(body);
+    }
+
     if (!sql || sql[0] == '\0') {
         xsqlc_free(sql);
+        xsql_free_query_parameters(bound_params, bound_param_count);
+        xsqlc_free(expected_source);
         send_json_err(conn, 400, "Empty query");
         if (gate_held) {
             gate_release(s);
@@ -1294,13 +1756,29 @@ static void handle_query(xsql_http_server *s, struct mg_connection *conn,
     if (json_incl) {
         opts.include_sql = true;
     }
+    if (is_bound) {
+        if (opts.continue_on_error) {
+            xsqlc_free(sql);
+            xsql_free_query_parameters(bound_params, bound_param_count);
+            xsqlc_free(expected_source);
+            send_json_coded_err(
+                conn, 400, "invalid_query_request",
+                "continue_on_error is not supported for bound queries");
+            if (gate_held) gate_release(s);
+            return;
+        }
+        opts.has_parameters = true;
+        opts.parameters = bound_params;
+        opts.parameter_count = bound_param_count;
+        opts.expected_source = expected_source;
+    }
     apply_timeout_header(conn, &opts);
 
     // Real chunked streaming: only with a stream executor, only outside queue
     // mode, and only when the client opts in. Everyone else falls through to
     // the buffered dispatch below unchanged.
     bool stream_ndjson = false;
-    if (s->stream_executor && !s->use_queue &&
+    if (!is_bound && s->stream_executor && !s->use_queue &&
         stream_requested(conn, &stream_ndjson)) {
         // The stream only knows two shapes: the JSON envelope, and NDJSON
         // (which is what ?format=jsonl asks for). Taking the stream anyway
@@ -1328,6 +1806,8 @@ static void handle_query(xsql_http_server *s, struct mg_connection *conn,
                               : xsqlc_sb_cstr(&mb));
             xsqlc_sb_free(&mb);
             xsqlc_free(sql);
+            xsql_free_query_parameters(bound_params, bound_param_count);
+            xsqlc_free(expected_source);
             if (gate_held) {
                 gate_release(s);
             }
@@ -1339,6 +1819,8 @@ static void handle_query(xsql_http_server *s, struct mg_connection *conn,
         request_cancel.epoch = cancel_epoch_snapshot(s);
         stream_query(s, conn, sql, &opts, stream_ndjson);
         xsqlc_free(sql);
+        xsql_free_query_parameters(bound_params, bound_param_count);
+        xsqlc_free(expected_source);
         if (gate_held) {
             gate_release(s);
         }
@@ -1347,43 +1829,106 @@ static void handle_query(xsql_http_server *s, struct mg_connection *conn,
 
     // Executor precedence: script > statement > query_fn.
     if (s->script_executor) {
+        xsql_http_buffered_response buf_res;
+        memset(&buf_res, 0, sizeof(buf_res));
+        buf_res.status = 200;
+        xsql_http_buffered_recovery_fn recover_fn = NULL;
+        xsql_http_buffered_recovery_cleanup_fn recover_cleanup = NULL;
+        void *recover_user = NULL;
+        if (s->prepare_buffered_response_recovery) {
+            s->prepare_buffered_response_recovery(
+                sql, &opts, format, &buf_res, &recover_fn, &recover_cleanup,
+                &recover_user, s->prepare_buffered_response_recovery_user);
+        }
+
         xsql_script_result *r = NULL;
         request_cancel.epoch = cancel_epoch_snapshot(s);  // execution starts now
         int rc = s->script_executor(sql, &opts, &r, s->script_executor_user);
+        const char *fail_msg = NULL;
+        bool ok = false;
         if (rc != XSQL_OK || !r) {
-            xsql_script_result_free(r);
-            send_json_err(conn, 500,
-                          "thinclient script executor returned an error");
+            fail_msg = "thinclient script executor returned an error";
         } else {
-            send_formatted(conn, r, format, opts.include_sql);
-            xsql_script_result_free(r);
+            ok = send_formatted_bound_or_plain(conn, r, format,
+                                               opts.include_sql, is_bound,
+                                               &fail_msg);
         }
+        if (!ok) {
+            bool recovered = false;
+            if (recover_fn) {
+                recovered = recover_fn(r, fail_msg ? fail_msg : "error",
+                                       &buf_res, recover_user);
+            }
+            if (recovered) {
+                send_buffered_response(conn, &buf_res);
+            } else {
+                send_json_err(conn, 500,
+                              fail_msg ? fail_msg : "Internal server error");
+            }
+        }
+        xsql_script_result_free(r);
+        if (recover_cleanup) {
+            recover_cleanup(recover_user);
+        }
+        buffered_response_free(&buf_res);
     } else if (s->statement_executor) {
+        xsql_http_buffered_response buf_res;
+        memset(&buf_res, 0, sizeof(buf_res));
+        buf_res.status = 200;
+        xsql_http_buffered_recovery_fn recover_fn = NULL;
+        xsql_http_buffered_recovery_cleanup_fn recover_cleanup = NULL;
+        void *recover_user = NULL;
+        if (s->prepare_buffered_response_recovery) {
+            s->prepare_buffered_response_recovery(
+                sql, &opts, format, &buf_res, &recover_fn, &recover_cleanup,
+                &recover_user, s->prepare_buffered_response_recovery_user);
+        }
+
         xsql_script_result *r = NULL;
         enum admit_result admission = ADMIT_OK;
         if (s->use_queue) {
             r = queue_and_wait_script(s, sql, &opts, &admission);
         } else {
+            request_cancel.epoch = cancel_epoch_snapshot(s);
             xsql_run_script(sql, s->statement_executor,
                             s->statement_executor_user, &opts, &r);
         }
-        if (r) {
-            if (admission == ADMIT_OK) {
-                send_formatted(conn, r, format, opts.include_sql);
-            } else {
-                char *json =
-                    xsql_script_result_to_json(r, opts.include_sql);
-                if (json) {
-                    send_json(conn, admission_http_status(admission), json);
-                    xsql_free(json);
-                } else {
-                    send_json_err(conn, 500, "Out of memory");
-                }
-            }
-            xsql_script_result_free(r);
+        const char *fail_msg = NULL;
+        bool ok = false;
+        if (!r) {
+            fail_msg = "Out of memory";
+        } else if (admission == ADMIT_OK) {
+            ok = send_formatted_bound_or_plain(conn, r, format,
+                                               opts.include_sql, false,
+                                               &fail_msg);
         } else {
-            send_json_err(conn, 500, "Out of memory");
+            char *json = xsql_script_result_to_json(r, opts.include_sql);
+            if (json) {
+                send_json(conn, admission_http_status(admission), json);
+                xsqlc_free(json);
+                ok = true;
+            } else {
+                fail_msg = "Out of memory";
+            }
         }
+        if (!ok) {
+            bool recovered = false;
+            if (recover_fn) {
+                recovered = recover_fn(r, fail_msg ? fail_msg : "error",
+                                       &buf_res, recover_user);
+            }
+            if (recovered) {
+                send_buffered_response(conn, &buf_res);
+            } else {
+                send_json_err(conn, 500,
+                              fail_msg ? fail_msg : "Internal server error");
+            }
+        }
+        xsql_script_result_free(r);
+        if (recover_cleanup) {
+            recover_cleanup(recover_user);
+        }
+        buffered_response_free(&buf_res);
     } else if (s->query_fn) {
         enum admit_result admission = ADMIT_OK;
         char *result = s->use_queue
@@ -1419,6 +1964,8 @@ static void handle_query(xsql_http_server *s, struct mg_connection *conn,
     }
 
     xsqlc_free(sql);
+    xsql_free_query_parameters(bound_params, bound_param_count);
+    xsqlc_free(expected_source);
     if (gate_held) {
         gate_release(s);
     }
@@ -1638,6 +2185,7 @@ static void server_destroy(xsql_http_server *s) {
     xsqlc_free(s->bind_address);
     xsqlc_free(s->auth_token);
     xsqlc_mtx_destroy(s->state_mtx);
+    xsqlc_mtx_destroy(s->lifecycle_mtx);
     xsqlc_mtx_destroy(s->queue_mtx);
     xsqlc_cond_destroy(s->queue_cv);
     xsqlc_mtx_destroy(s->ser_mtx);
@@ -1714,6 +2262,18 @@ int xsql_http_server_new(const xsql_http_server_config *cfg,
         s->stream_executor = cfg->stream_executor;
         s->stream_user = cfg->stream_user;
     }
+    if (XSQLC_CFG_HAS(cfg, bound_parameters)) {
+        s->bound_parameters = cfg->bound_parameters;
+    }
+    if (XSQLC_CFG_HAS(cfg, expected_source)) {
+        s->expected_source = cfg->expected_source;
+    }
+    if (XSQLC_CFG_HAS(cfg, prepare_buffered_response_recovery_user)) {
+        s->prepare_buffered_response_recovery =
+            cfg->prepare_buffered_response_recovery;
+        s->prepare_buffered_response_recovery_user =
+            cfg->prepare_buffered_response_recovery_user;
+    }
     s->interrupt_fn = NULL;
 
     bool ok = copy_opt(&s->tool_name, cfg->tool_name ? cfg->tool_name : "xsql") &&
@@ -1779,6 +2339,7 @@ int xsql_http_server_new(const xsql_http_server_config *cfg,
 
     if (ok) {
         ok = xsqlc_mtx_init(&s->state_mtx) == XSQL_OK &&
+             xsqlc_mtx_init(&s->lifecycle_mtx) == XSQL_OK &&
              xsqlc_mtx_init(&s->queue_mtx) == XSQL_OK &&
              xsqlc_cond_init(&s->queue_cv) == XSQL_OK &&
              xsqlc_mtx_init(&s->ser_mtx) == XSQL_OK &&
@@ -1803,10 +2364,12 @@ int xsql_http_server_start(xsql_http_server *s) {
     if (!s) {
         return -1;
     }
+    xsqlc_mtx_lock(s->lifecycle_mtx);
     xsqlc_mtx_lock(s->state_mtx);
     if (s->running) {
         int p = s->port;
         xsqlc_mtx_unlock(s->state_mtx);
+        xsqlc_mtx_unlock(s->lifecycle_mtx);
         return p;
     }
     xsqlc_mtx_unlock(s->state_mtx);
@@ -1815,6 +2378,7 @@ int xsql_http_server_start(xsql_http_server *s) {
     if (!is_loopback(s->bind_address) &&
         (!s->auth_token || s->auth_token[0] == '\0') &&
         !s->allow_insecure_no_auth) {
+        xsqlc_mtx_unlock(s->lifecycle_mtx);
         return -1;
     }
 
@@ -1843,6 +2407,7 @@ int xsql_http_server_start(xsql_http_server *s) {
     // 127.0.0.1, the same rendering url() reports.
     char *spec_host = xsql_format_url_host(s->bind_address);
     if (!spec_host) {
+        xsqlc_mtx_unlock(s->lifecycle_mtx);
         return -1;
     }
     for (int i = 0; i < ncand; ++i) {
@@ -1855,6 +2420,7 @@ int xsql_http_server_start(xsql_http_server *s) {
             // fail the bind instead. (Address is loop-invariant, so this fails
             // once for every candidate; -1 aborts start cleanly.)
             xsqlc_free(spec_host);
+            xsqlc_mtx_unlock(s->lifecycle_mtx);
             return -1;
         }
         // Keep-alive (C++ 736d023 raised httplib's 5-request ceiling for batch
@@ -1895,9 +2461,11 @@ int xsql_http_server_start(xsql_http_server *s) {
         xsqlc_mtx_unlock(s->state_mtx);
         mg_set_request_handler(ctx, "/", dispatch, s);
         xsqlc_free(spec_host);
+        xsqlc_mtx_unlock(s->lifecycle_mtx);
         return bound_port;
     }
     xsqlc_free(spec_host);
+    xsqlc_mtx_unlock(s->lifecycle_mtx);
     return -1;
 }
 
@@ -1905,6 +2473,7 @@ void xsql_http_server_stop(xsql_http_server *s) {
     if (!s) {
         return;
     }
+    xsqlc_mtx_lock(s->lifecycle_mtx);
     xsqlc_mtx_lock(s->state_mtx);
     s->running = false;
     struct mg_context *ctx = s->ctx;
@@ -1933,6 +2502,7 @@ void xsql_http_server_stop(xsql_http_server *s) {
     if (ctx) {
         mg_stop(ctx);  // blocks until civetweb workers drain
     }
+    xsqlc_mtx_unlock(s->lifecycle_mtx);
 }
 
 void xsql_http_server_free(xsql_http_server *s) {

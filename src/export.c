@@ -179,10 +179,18 @@ static int export_one_table(struct xsql_db *db, const char *table,
         return rc;
     }
 
-    // Buffer the CREATE body so we can skip a column-less table entirely.
-    xsqlc_strbuf create_body;
-    xsqlc_sb_init(&create_body);
-    size_t ncols = 0;
+    // Buffer column descriptors first so composite PRIMARY KEYs emit a single
+    // table-level PRIMARY KEY (...) constraint instead of invalid inline PKs.
+    typedef struct {
+        char *name_q;
+        char *type;
+        char *dflt;
+        bool  notnull;
+        int   pk;
+    } export_col_info;
+    export_col_info *cols = NULL;
+    size_t ncols = 0, col_cap = 0;
+    size_t pk_count = 0;
     while (xsql_stmt_step(cst) == XSQL_ROW) {
         const char *cname = xsql_stmt_col_text(cst, 1);
         bool type_null = xsql_stmt_column_is_null(cst, 2);
@@ -190,46 +198,113 @@ static int export_one_table(struct xsql_db *db, const char *table,
         bool notnull = xsql_stmt_col_int(cst, 3) != 0;
         bool dflt_null = xsql_stmt_column_is_null(cst, 4);
         const char *cdflt = xsql_stmt_col_text(cst, 4);
-        bool pk = xsql_stmt_col_int(cst, 5) != 0;
+        int pk = xsql_stmt_col_int(cst, 5);
 
-        if (ncols > 0) {
-            xsqlc_sb_append_len(&create_body, ",\n", 2);
+        if (ncols == col_cap) {
+            size_t ncap = col_cap ? col_cap * 2 : 8;
+            export_col_info *grown = (export_col_info *)xsqlc_realloc(
+                cols, ncap * sizeof(*grown));
+            if (!grown) {
+                for (size_t i = 0; i < ncols; ++i) {
+                    xsqlc_free(cols[i].name_q);
+                    xsqlc_free(cols[i].type);
+                    xsqlc_free(cols[i].dflt);
+                }
+                xsqlc_free(cols);
+                xsql_stmt_finalize(cst);
+                xsqlc_free(quoted);
+                return XSQL_NO_MEMORY;
+            }
+            cols = grown;
+            col_cap = ncap;
         }
         char *cq = xsql_quote_identifier(cname ? cname : "");
-        if (!cq) {
-            // Do not emit an empty identifier and press on with an invalid
-            // CREATE TABLE — propagate the allocation failure so the caller sees
-            // a clean XSQL_NO_MEMORY instead of corrupt DDL.
-            xsqlc_sb_free(&create_body);
+        char *ct = (!type_null && ctype && ctype[0]) ? xsqlc_strdup(ctype) : NULL;
+        char *cd = (!dflt_null && cdflt && cdflt[0]) ? xsqlc_strdup(cdflt) : NULL;
+        if (!cq || ((!type_null && ctype && ctype[0]) && !ct) ||
+            ((!dflt_null && cdflt && cdflt[0]) && !cd)) {
+            xsqlc_free(cq);
+            xsqlc_free(ct);
+            xsqlc_free(cd);
+            for (size_t i = 0; i < ncols; ++i) {
+                xsqlc_free(cols[i].name_q);
+                xsqlc_free(cols[i].type);
+                xsqlc_free(cols[i].dflt);
+            }
+            xsqlc_free(cols);
             xsql_stmt_finalize(cst);
             xsqlc_free(quoted);
             return XSQL_NO_MEMORY;
         }
-        xsqlc_sb_append(&create_body, "    ");
-        xsqlc_sb_append(&create_body, cq);
-        xsqlc_free(cq);
-        if (!type_null && ctype && ctype[0]) {
-            xsqlc_sb_putc(&create_body, ' ');
-            xsqlc_sb_append(&create_body, ctype);
-        }
-        if (pk) {
-            xsqlc_sb_append(&create_body, " PRIMARY KEY");
-        }
-        if (notnull) {
-            xsqlc_sb_append(&create_body, " NOT NULL");
-        }
-        if (!dflt_null && cdflt && cdflt[0]) {
-            xsqlc_sb_append(&create_body, " DEFAULT ");
-            xsqlc_sb_append(&create_body, cdflt);
+        cols[ncols].name_q = cq;
+        cols[ncols].type = ct;
+        cols[ncols].dflt = cd;
+        cols[ncols].notnull = notnull;
+        cols[ncols].pk = pk;
+        if (pk > 0) {
+            ++pk_count;
         }
         ++ncols;
     }
     xsql_stmt_finalize(cst);
 
     if (ncols == 0) {
-        xsqlc_sb_free(&create_body);
+        xsqlc_free(cols);
         xsqlc_free(quoted);
         return XSQL_OK;  // skip a table with no columns
+    }
+
+    xsqlc_strbuf create_body;
+    xsqlc_sb_init(&create_body);
+    bool composite_pk = pk_count > 1;
+    for (size_t i = 0; i < ncols; ++i) {
+        if (i > 0) {
+            xsqlc_sb_append_len(&create_body, ",\n", 2);
+        }
+        xsqlc_sb_append(&create_body, "    ");
+        xsqlc_sb_append(&create_body, cols[i].name_q);
+        if (cols[i].type) {
+            xsqlc_sb_putc(&create_body, ' ');
+            xsqlc_sb_append(&create_body, cols[i].type);
+        }
+        if (cols[i].pk > 0 && !composite_pk) {
+            xsqlc_sb_append(&create_body, " PRIMARY KEY");
+        }
+        if (cols[i].notnull) {
+            xsqlc_sb_append(&create_body, " NOT NULL");
+        }
+        if (cols[i].dflt) {
+            xsqlc_sb_append(&create_body, " DEFAULT ");
+            xsqlc_sb_append(&create_body, cols[i].dflt);
+        }
+    }
+    if (composite_pk) {
+        xsqlc_sb_append(&create_body, ",\n    PRIMARY KEY (");
+        bool first_pk = true;
+        for (int seq = 1; seq <= (int)ncols; ++seq) {
+            for (size_t i = 0; i < ncols; ++i) {
+                if (cols[i].pk == seq) {
+                    if (!first_pk) {
+                        xsqlc_sb_append_len(&create_body, ", ", 2);
+                    }
+                    first_pk = false;
+                    xsqlc_sb_append(&create_body, cols[i].name_q);
+                }
+            }
+        }
+        xsqlc_sb_putc(&create_body, ')');
+    }
+    for (size_t i = 0; i < ncols; ++i) {
+        xsqlc_free(cols[i].name_q);
+        xsqlc_free(cols[i].type);
+        xsqlc_free(cols[i].dflt);
+    }
+    xsqlc_free(cols);
+
+    if (xsqlc_sb_oom(&create_body)) {
+        xsqlc_sb_free(&create_body);
+        xsqlc_free(quoted);
+        return XSQL_NO_MEMORY;
     }
 
     // Open the data and take the first step before writing anything.
@@ -238,6 +313,12 @@ static int export_one_table(struct xsql_db *db, const char *table,
     xsqlc_sb_append(&select, "SELECT * FROM ");
     xsqlc_sb_append(&select, quoted);
     xsqlc_sb_putc(&select, ';');
+    if (xsqlc_sb_oom(&select)) {
+        xsqlc_sb_free(&select);
+        xsqlc_sb_free(&create_body);
+        xsqlc_free(quoted);
+        return XSQL_NO_MEMORY;
+    }
     xsql_stmt *dst = NULL;
     rc = xsql_db_prepare(db, xsqlc_sb_cstr(&select), &dst);
     xsqlc_sb_free(&select);

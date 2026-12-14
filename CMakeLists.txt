@@ -11,7 +11,7 @@ cmake_minimum_required(VERSION 3.20)
 # Enable CMAKE_MSVC_RUNTIME_LIBRARY support (required for e.g. IDA SDK /MT hosts).
 cmake_policy(SET CMP0091 NEW)
 
-project(libxsqlc VERSION 0.0.3 LANGUAGES C)
+project(libxsqlc VERSION 0.0.4 LANGUAGES C)
 
 # Detect standalone vs. embedded (vendored subdirectory / larger project).
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
@@ -64,6 +64,11 @@ add_library(xsqlc ${XSQLC_LIB_TYPE}
     src/capabilities.c
     src/function.c
     src/aggregate.c
+    src/statement_sql.c
+    src/bound_query.c
+    src/statement_extensions.c
+    src/statement_inspection.c
+    src/prepared_statement.c
     src/script.c
     src/script_stream.c
     src/format.c
@@ -94,6 +99,9 @@ target_include_directories(xsqlc
 # sqlite3 is an implementation detail: PRIVATE so sqlite3.h never leaks to
 # consumers (public headers use forward declarations for raw-handle hatches).
 target_link_libraries(xsqlc PRIVATE sqlite3)
+if(UNIX)
+    target_link_libraries(xsqlc PRIVATE m)
+endif()
 
 # Strict C11 everywhere (no compiler extensions).
 set_target_properties(xsqlc PROPERTIES

@@ -106,6 +106,16 @@ static void append_statement_json(xsqlc_strbuf *sb,
         }
         xsqlc_sb_putc(sb, ']');
     }
+    if (s->extensions && !xsql_statement_extensions_empty(s->extensions)) {
+        char *ext_json = xsql_statement_extensions_to_json(s->extensions);
+        if (!ext_json) {
+            sb->oom = true;
+        } else {
+            xsqlc_sb_append(sb, ",\"extensions\":");
+            xsqlc_sb_append(sb, ext_json);
+            xsqlc_free(ext_json);
+        }
+    }
 
     xsqlc_sb_putc(sb, '}');
 }

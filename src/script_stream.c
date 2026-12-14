@@ -254,12 +254,42 @@ static void free_keys(char **keys, int count) {
     xsqlc_free(keys);
 }
 
+static bool option_has_parameters(const xsql_script_opts *options) {
+    return options &&
+           options->struct_size >=
+               offsetof(xsql_script_opts, parameter_count) +
+                   sizeof(options->parameter_count) &&
+           options->has_parameters;
+}
+
 static int stream_script(xsql_db *db, const char *script,
                          const xsql_script_opts *options,
                          xsql_stream_sink_fn sink, void *user,
                          bool ndjson) {
     if (!db || !db->db || !script || !sink) {
         return XSQL_MISUSE;
+    }
+    stream_output output = {sink, user, false};
+    if (option_has_parameters(options)) {
+        const char *msg = "Bound queries require buffered JSON";
+        xsqlc_strbuf err;
+        xsqlc_sb_init(&err);
+        if (ndjson) {
+            xsqlc_sb_append(&err, "{\"error\":");
+            xsqlc_json_append_string(&err, msg, strlen(msg));
+            xsqlc_sb_append(&err, "}\n");
+        } else {
+            xsqlc_sb_append(
+                &err,
+                "{\"success\":false,\"statement_count\":0,\"results\":[],"
+                "\"row_count_total\":0,\"elapsed_ms_total\":0,"
+                "\"first_error_index\":null,\"parse_error\":");
+            xsqlc_json_append_string(&err, msg, strlen(msg));
+            xsqlc_sb_putc(&err, '}');
+        }
+        int erc = emit_buffer(&output, &err);
+        xsqlc_sb_free(&err);
+        return erc;
     }
     char **statements = NULL;
     size_t statement_count = 0;
@@ -269,7 +299,6 @@ static int stream_script(xsql_db *db, const char *script,
         return status;
     }
 
-    stream_output output = {sink, user, false};
     if (!ndjson) {
         xsqlc_strbuf header;
         xsqlc_sb_init(&header);

@@ -21,6 +21,9 @@
 #include <libxsqlc/statement.h>
 #include <libxsqlc/result.h>
 #include <libxsqlc/database.h>
+#include <libxsqlc/bound_query.h>
+#include <libxsqlc/statement_extensions.h>
+#include <libxsqlc/statement_inspection.h>
 #include <libxsqlc/settings.h>
 #include <libxsqlc/capabilities.h>
 #include <libxsqlc/script.h>

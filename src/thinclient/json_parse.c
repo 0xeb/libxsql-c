@@ -19,7 +19,7 @@
 #include <string.h>
 
 // bool | number!=0 | "1" | "true".
-static bool read_flag(const xsqlc_jval *obj, const char *key) {
+bool xsqlc_json_read_flag(const xsqlc_jval *obj, const char *key) {
     const xsqlc_jval *v = xsqlc_json_member(obj, key);
     if (!v) {
         return false;
@@ -76,8 +76,8 @@ xsqlc_qbody_status xsqlc_resolve_query_body(const char *body, bool declared_json
 
     if (has_sql) {
         *sql_out = dup_n(sqlv->str ? sqlv->str : "", sqlv->strlen);
-        *continue_on_error_out = read_flag(j, "continue_on_error");
-        *include_sql_out = read_flag(j, "include_sql");
+        *continue_on_error_out = xsqlc_json_read_flag(j, "continue_on_error");
+        *include_sql_out = xsqlc_json_read_flag(j, "include_sql");
         xsqlc_json_free(j);
         return XSQLC_QBODY_OK;
     }

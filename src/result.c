@@ -204,7 +204,7 @@ static void result_clear_rows(xsql_result *r) {
 
 // Monotonic millisecond clock for deadline + elapsed math. Steady (unaffected by
 // wall-clock adjustments).
-static long long mono_now_ms(void) {
+long long xsqlc_mono_now_ms(void) {
 #if defined(_WIN32)
     LARGE_INTEGER freq, ctr;
     if (!QueryPerformanceFrequency(&freq) || freq.QuadPart == 0) {
@@ -226,7 +226,7 @@ static long long mono_now_ms(void) {
 
 // Whole-millisecond elapsed since a monotonic start stamp (never negative).
 static int elapsed_ms_since(long long start_ms) {
-    long long ms = mono_now_ms() - start_ms;
+    long long ms = xsqlc_mono_now_ms() - start_ms;
     if (ms < 0) {
         ms = 0;
     }
@@ -257,28 +257,10 @@ static void result_add_warning(xsql_result *r, const char *msg) {
 // predicate — which is honored even when timeout_ms == 0.
 // ---------------------------------------------------------------------------
 
-// One guarded query's budget. A query issued on the same connection while
-// another one runs (from a scalar function or a host-language bridge) links to
-// the connection's innermost active budget as its parent and stops as soon as
-// ANY enclosing query is cancelled or past its deadline: a nested query never
-// extends the enclosing statement's budget. A query on another connection has
-// no parent and keeps its own budget.
-struct xsqlc_query_budget {
-    long long   started_ms;
-    int         timeout_ms;
-    bool        timed_out;
-    // Optional cooperative-cancellation predicate (function pointer + user-data).
-    // Checked ahead of the deadline and effective even when timeout_ms == 0.
-    int       (*cancel)(void *user);
-    void       *cancel_user;
-    bool        cancelled;
-    struct xsqlc_query_budget *parent;  // enclosing query on this connection
-};
-
 // True once this query, or any query enclosing it on the connection, is
 // cancelled or past its deadline. Latches the cause (cancelled / timed_out) so
 // the classify step can tell them apart; an enclosing cause is inherited.
-static bool budget_spent(struct xsqlc_query_budget *st) {
+bool xsqlc_budget_spent(struct xsqlc_query_budget *st) {
     if (!st) {
         return false;
     }
@@ -289,7 +271,7 @@ static bool budget_spent(struct xsqlc_query_budget *st) {
         st->cancelled = true;
         return true;
     }
-    if (st->parent && budget_spent(st->parent)) {
+    if (st->parent && xsqlc_budget_spent(st->parent)) {
         if (st->parent->timed_out) {
             st->timed_out = true;
         } else {
@@ -301,7 +283,7 @@ static bool budget_spent(struct xsqlc_query_budget *st) {
         return true;
     }
     if (st->timeout_ms > 0 &&
-        mono_now_ms() - st->started_ms >= st->timeout_ms) {
+        xsqlc_mono_now_ms() - st->started_ms >= st->timeout_ms) {
         st->timed_out = true;
         return true;
     }
@@ -310,14 +292,14 @@ static bool budget_spent(struct xsqlc_query_budget *st) {
 
 // sqlite3_progress_handler callback: return nonzero to abort the statement.
 // Cancellation takes precedence over the deadline (and works under timeout_ms == 0).
-static int progress_cb(void *user) {
-    return budget_spent((struct xsqlc_query_budget *)user) ? 1 : 0;
+int xsqlc_budget_progress_cb(void *user) {
+    return xsqlc_budget_spent((struct xsqlc_query_budget *)user) ? 1 : 0;
 }
 
 // xsql_vtab interrupt checker: true once cancellation was requested or a
 // deadline has passed (so a long native vtable loop bails on either).
-static bool deadline_reached(void *user) {
-    return budget_spent((struct xsqlc_query_budget *)user);
+bool xsqlc_budget_vtab_interrupt(void *user) {
+    return xsqlc_budget_spent((struct xsqlc_query_budget *)user);
 }
 
 // Bind `params` to `stmt`. On failure writes the error into `r` and returns
@@ -401,9 +383,10 @@ static int query_execute(xsql_db *db, const char *sql, bool with_params,
         // Cover prepare-time xBestIndex and other module callbacks as part of
         // the same per-statement deadline.
         xsqlc_progress_guard_enter(
-            &progress_guard, db->db, progress_steps, progress_cb, ts);
+            &progress_guard, db->db, progress_steps, xsqlc_budget_progress_cb,
+            ts);
         xsqlc_interrupt_guard_enter(
-            &interrupt_guard, deadline_reached, ts);
+            &interrupt_guard, xsqlc_budget_vtab_interrupt, ts);
     }
 
     sqlite3_stmt *stmt = NULL;
@@ -512,7 +495,7 @@ static int query_execute(xsql_db *db, const char *sql, bool with_params,
         // Poll once before every step. SQLite's progress callback may not run
         // for a short mutating statement, so an already-cancelled request must
         // not execute it at all.
-        if (guard_enabled && budget_spent(ts)) {
+        if (guard_enabled && xsqlc_budget_spent(ts)) {
             rc = SQLITE_INTERRUPT;
             break;
         }
@@ -651,7 +634,7 @@ static int query_run(xsql_db *db, const char *sql, bool with_params,
 
     struct xsqlc_query_budget ts;
     memset(&ts, 0, sizeof(ts));
-    ts.started_ms = mono_now_ms();
+    ts.started_ms = xsqlc_mono_now_ms();
     ts.timeout_ms = timeout_ms;
     ts.cancel = should_cancel;
     ts.cancel_user = should_cancel_user;

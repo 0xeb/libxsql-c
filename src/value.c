@@ -108,8 +108,12 @@ void xsql_result_text_static(xsql_context *ctx, const char *s) {
 }
 
 void xsql_result_blob(xsql_context *ctx, const void *data, size_t len) {
-    int n = (len > (size_t)0x7fffffff) ? 0x7fffffff : (int)len;
-    sqlite3_result_blob(as_context(ctx), data, n, SQLITE_TRANSIENT);
+    if (len == 0) {
+        sqlite3_result_zeroblob(as_context(ctx), 0);
+        return;
+    }
+    sqlite3_result_blob64(as_context(ctx), data, (sqlite3_uint64)len,
+                          SQLITE_TRANSIENT);
 }
 
 void xsql_result_null(xsql_context *ctx) {

@@ -113,7 +113,14 @@ struct xsql_db {
     // Row writes accepted by this connection's counting virtual tables
     // (xsql_db_vtab_write_count). Bumped and read under the connection mutex.
     uint64_t               vtab_write_count;
+    // Active prepare-only statement inspection capture (statement_inspection.c).
+    struct xsqlc_inspection_capture *active_inspection;
 };
+
+// Hook invoked by xsqlc_write_surface_authorizer when active_inspection != NULL.
+int xsqlc_inspection_authorize(struct xsqlc_inspection_capture *cap, int action,
+                               const char *a1, const char *a2,
+                               const char *db_name, const char *trigger);
 
 // Record one accepted virtual-table row write on `owner` (no-op when the table
 // opted out with counts_as_write(false), or when there is no owner). Called by
@@ -149,6 +156,31 @@ struct xsql_stmt {
 // statement.c so the wrapper layout stays owned there.
 struct xsql_stmt *xsqlc_stmt_wrap(struct sqlite3_stmt *stmt,
                                   struct sqlite3 *db);
+
+// One guarded query/inspection budget (defined here so result.c and
+// statement_inspection.c share the same connection-wide active_query chain).
+struct xsqlc_query_budget {
+    long long   started_ms;
+    int         timeout_ms;
+    bool        timed_out;
+    int       (*cancel)(void *user);
+    void       *cancel_user;
+    bool        cancelled;
+    struct xsqlc_query_budget *parent;
+};
+
+long long xsqlc_mono_now_ms(void);
+bool      xsqlc_budget_spent(struct xsqlc_query_budget *st);
+int       xsqlc_budget_progress_cb(void *user);
+bool      xsqlc_budget_vtab_interrupt(void *user);
+
+// Refcounted immutable prepared-statement extensions state (prepared_statement.c
+// <-> statement_extensions.c), enabling zero-allocation freeze and adopt.
+typedef struct xsqlc_prepared_state xsqlc_prepared_state;
+void  xsqlc_prepared_state_retain(xsqlc_prepared_state *st);
+void  xsqlc_prepared_state_release(xsqlc_prepared_state *st);
+bool  xsqlc_prepared_state_empty(const xsqlc_prepared_state *st);
+char *xsqlc_prepared_state_to_json(const xsqlc_prepared_state *st);
 
 // Register the built-in aggregates (currently blob_concat) on a freshly-opened
 // connection. Defined in aggregate.c; called from xsql_open. Returns an

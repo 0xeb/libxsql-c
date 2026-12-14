@@ -20,9 +20,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
-// Raw escape-hatch handle: forward-declared so this header never pulls in
+// Raw escape-hatch handles: forward-declared so this header never pulls in
 // sqlite3.h.
 struct sqlite3;
+struct sqlite3_module;
 
 #ifdef __cplusplus
 extern "C" {
@@ -240,6 +241,17 @@ XSQL_API uint64_t xsql_db_vtab_write_count(const xsql_db *db);
 // Last error text for this connection (borrowed; valid until the next API call
 // on the same db). Never NULL.
 XSQL_API const char *xsql_db_errmsg(const xsql_db *db);
+
+// Raw SQLite virtual-table module registration. `destroy` (may be NULL) is
+// invoked with `user` when the module is removed, the connection closes, or
+// registration fails (SQLite sqlite3_create_module_v2 ownership semantics).
+XSQL_API int xsql_db_register_sqlite_module(xsql_db *db, const char *name,
+                                            const struct sqlite3_module *module,
+                                            void *user,
+                                            void (*destroy)(void *));
+
+// Record one accepted virtual-table row write from a custom SQLite module.
+XSQL_API void xsql_db_note_vtab_write(xsql_db *db, bool counts_as_write);
 
 // Raw escape hatch: the underlying sqlite3* (borrowed). NULL if closed.
 XSQL_API struct sqlite3 *xsql_db_handle(xsql_db *db);

@@ -51,6 +51,9 @@ typedef struct xsql_http_status_out xsql_http_status_out;
 // Write coalescer for streamed responses (see "Streaming write coalescer").
 typedef struct xsql_stream_coalescer xsql_stream_coalescer;
 
+// Mutable buffered HTTP response passed to buffered response recovery hooks.
+typedef struct xsql_http_buffered_response xsql_http_buffered_response;
+
 // ---------------------------------------------------------------------------
 // Callback typedefs
 //
@@ -118,6 +121,26 @@ typedef void (*xsql_http_stream_executor_fn)(const char *script,
                                              bool ndjson,
                                              xsql_stream_sink_fn sink,
                                              void *sink_user, void *user);
+
+// Buffered HTTP response recovery callbacks. When a buffered /query script
+// execution or formatting fails, the prepared recovery callback receives the
+// retained xsql_script_result (if any) and error message and may populate `out`
+// and return true to override the default 500 error response.
+typedef bool (*xsql_http_buffered_recovery_fn)(
+    const xsql_script_result *result,
+    const char *error,
+    xsql_http_buffered_response *out,
+    void *recovery_user);
+typedef void (*xsql_http_buffered_recovery_cleanup_fn)(void *recovery_user);
+typedef void (*xsql_http_prepare_buffered_recovery_fn)(
+    const char *sql,
+    const xsql_script_opts *opts,
+    const char *output_format,
+    xsql_http_buffered_response *out,
+    xsql_http_buffered_recovery_fn *out_recover,
+    xsql_http_buffered_recovery_cleanup_fn *out_cleanup,
+    void **out_recovery_user,
+    void *user);
 
 // ---------------------------------------------------------------------------
 // Extra routes (transport-neutral; declarative)
@@ -233,6 +256,13 @@ typedef struct xsql_http_server_config {
     // `X-XSQL-Stream: ndjson`; anything else is a 400 before the executor runs.
     xsql_http_stream_executor_fn stream_executor;
     void                        *stream_user;
+
+    // ABI-growth fields: bound HTTP query protocol (`xsql.bound-query.v1`) and
+    // per-request buffered response recovery hook.
+    bool                                   bound_parameters;
+    bool                                   expected_source;
+    xsql_http_prepare_buffered_recovery_fn prepare_buffered_response_recovery;
+    void                                  *prepare_buffered_response_recovery_user;
 } xsql_http_server_config;
 
 // ---------------------------------------------------------------------------
@@ -252,6 +282,14 @@ XSQL_API void xsql_http_response_set_status(xsql_http_response *out, int status)
 // Provide the status-fn JSON object (a "{...}" string) to merge-patch.
 XSQL_API void xsql_http_status_out_set_json(xsql_http_status_out *out,
                                             const char *json_object);
+// Buffered response recovery setters (valid only inside recovery callbacks).
+XSQL_API void xsql_http_buffered_response_set_status(
+    xsql_http_buffered_response *out, int status);
+XSQL_API void xsql_http_buffered_response_set_body(
+    xsql_http_buffered_response *out, const char *body, size_t len,
+    const char *content_type);
+XSQL_API void xsql_http_buffered_response_set_header(
+    xsql_http_buffered_response *out, const char *name, const char *value);
 
 // ---------------------------------------------------------------------------
 // Lifecycle
@@ -366,6 +404,19 @@ static inline void xsql_http_response_set_status(xsql_http_response *out,
 static inline void xsql_http_status_out_set_json(xsql_http_status_out *out,
                                                  const char *json_object) {
     (void)out; (void)json_object;
+}
+static inline void xsql_http_buffered_response_set_status(
+    xsql_http_buffered_response *out, int status) {
+    (void)out; (void)status;
+}
+static inline void xsql_http_buffered_response_set_body(
+    xsql_http_buffered_response *out, const char *body, size_t len,
+    const char *content_type) {
+    (void)out; (void)body; (void)len; (void)content_type;
+}
+static inline void xsql_http_buffered_response_set_header(
+    xsql_http_buffered_response *out, const char *name, const char *value) {
+    (void)out; (void)name; (void)value;
 }
 static inline int xsql_http_server_new(const xsql_http_server_config *cfg,
                                        xsql_http_server **out) {

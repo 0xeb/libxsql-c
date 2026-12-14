@@ -42,6 +42,7 @@ struct xsql_script_statement {
     bool           partial;        // rows are partial (a timeout kept them)
     char         **warnings;       // warning_count strings (xsqlc heap)
     size_t         warning_count;
+    struct xsql_statement_extensions *extensions;  // NULL when empty/unset
 };
 
 // The aggregate envelope.

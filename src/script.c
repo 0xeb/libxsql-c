@@ -18,7 +18,13 @@
 #include "internal/internal.h"
 #include "internal/json.h"
 #include "internal/script_internal.h"
+#include "internal/statement_sql.h"
 #include "internal/strbuf.h"
+
+int xsqlc_statement_extensions_set_jval(xsql_statement_extensions *ext,
+                                        const char *name,
+                                        const xsqlc_jval *val,
+                                        char **out_error);
 
 #include <sqlite3.h>
 
@@ -78,6 +84,7 @@ void xsqlc_stmt_dispose(struct xsql_script_statement *s) {
         }
         xsqlc_free(s->warnings);
     }
+    xsql_statement_extensions_free(s->extensions);
     memset(s, 0, sizeof(*s));
 }
 
@@ -255,91 +262,41 @@ int xsql_stmt_out_add_row(struct xsql_script_statement *out,
     return stmt_add_row_bytes(out, cells, NULL, nulls, ncells, nnulls);
 }
 
+xsql_statement_extensions *xsql_stmt_out_extensions(
+    struct xsql_script_statement *out) {
+    if (!out) {
+        return NULL;
+    }
+    if (!out->extensions) {
+        out->extensions = xsql_statement_extensions_new();
+    }
+    return out->extensions;
+}
+
+int xsql_stmt_out_set_extension_json(struct xsql_script_statement *out,
+                                     const char *name,
+                                     const char *json_object,
+                                     char **out_error) {
+    if (out_error) *out_error = NULL;
+    if (!out) {
+        if (out_error) *out_error = xsqlc_strdup("invalid statement output");
+        return XSQL_MISUSE;
+    }
+    xsql_statement_extensions *ext = xsql_stmt_out_extensions(out);
+    if (!ext) {
+        if (out_error) *out_error = xsqlc_strdup("out of memory");
+        return XSQL_NO_MEMORY;
+    }
+    return xsql_statement_extensions_set_json(ext, name, json_object,
+                                              out_error);
+}
+
 // ===========================================================================
 // Statement splitter
 // ===========================================================================
 
-// Trim leading/trailing whitespace and, if non-empty, push a copy onto the
-// growable array. Returns false only on allocation failure.
-static bool split_push_trimmed(char ***arr, size_t *n, size_t *cap,
-                               const char *data, size_t len) {
-    size_t start = 0;
-    while (start < len && isspace((unsigned char)data[start])) {
-        ++start;
-    }
-    size_t end = len;
-    while (end > start && isspace((unsigned char)data[end - 1])) {
-        --end;
-    }
-    if (end == start) {
-        return true;  // empty after trim; nothing to push
-    }
-    if (*n == *cap) {
-        size_t new_cap = *cap ? *cap * 2 : 8;
-        char **grown = (char **)xsqlc_realloc(*arr, new_cap * sizeof(*grown));
-        if (!grown) {
-            return false;
-        }
-        *arr = grown;
-        *cap = new_cap;
-    }
-    size_t sub = end - start;
-    char *copy = (char *)xsqlc_malloc(sub + 1);
-    if (!copy) {
-        return false;
-    }
-    memcpy(copy, data + start, sub);
-    copy[sub] = '\0';
-    (*arr)[(*n)++] = copy;
-    return true;
-}
-
 int xsql_script_split(const char *script, char ***out, size_t *count) {
-    if (!out || !count) {
-        return XSQL_MISUSE;
-    }
-    *out = NULL;
-    *count = 0;
-    if (!script) {
-        return XSQL_OK;
-    }
-
-    char **stmts = NULL;
-    size_t n = 0, cap = 0;
-    xsqlc_strbuf cur;
-    xsqlc_sb_init(&cur);
-    int rc = XSQL_OK;
-
-    for (const char *p = script; *p; ++p) {
-        xsqlc_sb_putc(&cur, *p);
-        if (xsqlc_sb_oom(&cur)) {
-            rc = XSQL_NO_MEMORY;
-            goto done;
-        }
-        if (sqlite3_complete(cur.data)) {
-            if (!split_push_trimmed(&stmts, &n, &cap, cur.data, cur.len)) {
-                rc = XSQL_NO_MEMORY;
-                goto done;
-            }
-            xsqlc_sb_free(&cur);
-            xsqlc_sb_init(&cur);
-        }
-    }
-    // Trailing statement without a terminating ';'.
-    if (cur.data && !split_push_trimmed(&stmts, &n, &cap, cur.data, cur.len)) {
-        rc = XSQL_NO_MEMORY;
-        goto done;
-    }
-
-done:
-    xsqlc_sb_free(&cur);
-    if (rc != XSQL_OK) {
-        xsql_free_strings(stmts, n);
-        return rc;
-    }
-    *out = stmts;
-    *count = n;
-    return XSQL_OK;
+    return xsqlc_split_sql_statements(script, out, count);
 }
 
 void xsql_free_strings(char **strings, size_t count) {
@@ -383,6 +340,19 @@ static int (*opt_should_cancel(const xsql_script_opts *opts))(void *) {
 static void *opt_should_cancel_user(const xsql_script_opts *opts) {
     return opts_have_cancel(opts) ? opts->should_cancel_user : NULL;
 }
+static bool opt_has_parameters(const xsql_script_opts *opts) {
+    return opts &&
+           opts->struct_size >=
+               offsetof(xsql_script_opts, parameter_count) +
+                   sizeof(opts->parameter_count) &&
+           opts->has_parameters;
+}
+static const xsql_param *opt_parameters(const xsql_script_opts *opts) {
+    return opt_has_parameters(opts) ? opts->parameters : NULL;
+}
+static size_t opt_parameter_count(const xsql_script_opts *opts) {
+    return opt_has_parameters(opts) ? opts->parameter_count : 0;
+}
 
 static bool statement_reports_cancellation(
     const struct xsql_script_statement *statement) {
@@ -416,14 +386,53 @@ static int run_script_core(const char *script, xsql_script_executor_fn exec,
 
     char **stmts = NULL;
     size_t nstmts = 0;
-    int split_rc = xsql_script_split(script, &stmts, &nstmts);
-    if (split_rc != XSQL_OK) {
-        // The splitter does not parse — its only non-OK outcome is allocation
-        // pressure (XSQL_NO_MEMORY). Propagate OOM distinctly (no misleading
-        // "parse error" envelope) so callers can tell it apart from real SQL
-        // errors, matching the port's propagate-OOM convention.
-        xsqlc_free(r);
-        return split_rc == XSQL_NO_MEMORY ? XSQL_NO_MEMORY : split_rc;
+    if (opt_has_parameters(opts)) {
+        char err_buf[256];
+        err_buf[0] = '\0';
+        char *single = NULL;
+        int prc = xsqlc_collect_safe_prepared_statement(
+            script ? script : "", script ? strlen(script) : 0, &single, NULL,
+            NULL, err_buf, sizeof(err_buf));
+        if (prc == XSQL_NO_MEMORY) {
+            xsqlc_free(r);
+            return XSQL_NO_MEMORY;
+        }
+        if (prc != XSQL_OK) {
+            r->success = false;
+            r->parse_error = xsqlc_strdup(err_buf[0] ? err_buf : "Invalid bound query");
+            if (!r->parse_error) {
+                xsqlc_free(r);
+                return XSQL_NO_MEMORY;
+            }
+            *out = r;
+            return XSQL_ERROR;
+        }
+        if (opt_continue_on_error(opts)) {
+            xsqlc_free(single);
+            r->success = false;
+            r->parse_error = xsqlc_strdup(
+                "Bound queries require exactly one statement and fail-fast execution");
+            if (!r->parse_error) {
+                xsqlc_free(r);
+                return XSQL_NO_MEMORY;
+            }
+            *out = r;
+            return XSQL_ERROR;
+        }
+        stmts = (char **)xsqlc_malloc(sizeof(*stmts));
+        if (!stmts) {
+            xsqlc_free(single);
+            xsqlc_free(r);
+            return XSQL_NO_MEMORY;
+        }
+        stmts[0] = single;
+        nstmts = 1;
+    } else {
+        int split_rc = xsql_script_split(script, &stmts, &nstmts);
+        if (split_rc != XSQL_OK) {
+            xsqlc_free(r);
+            return split_rc == XSQL_NO_MEMORY ? XSQL_NO_MEMORY : split_rc;
+        }
     }
 
     r->statement_count = nstmts;
@@ -527,10 +536,13 @@ int xsql_run_script(const char *script, xsql_script_executor_fn exec, void *user
 // per-statement query deadline and cooperative-cancel predicate read from the
 // script options.
 struct db_script_ctx {
-    struct xsql_db *db;
-    int             timeout_ms;
-    int           (*should_cancel)(void *user);
-    void           *should_cancel_user;
+    struct xsql_db   *db;
+    int               timeout_ms;
+    int             (*should_cancel)(void *user);
+    void             *should_cancel_user;
+    bool              has_parameters;
+    const xsql_param *parameters;
+    size_t            parameter_count;
 };
 
 static void db_script_exec(const char *sql, struct xsql_script_statement *out,
@@ -544,7 +556,12 @@ static void db_script_exec(const char *sql, struct xsql_script_statement *out,
     // stops ASAP (partial rows only for read-only statements).
     qo.should_cancel = ctx->should_cancel;
     qo.should_cancel_user = ctx->should_cancel_user;
-    xsql_db_query_opts(ctx->db, sql, &qo, &res);
+    if (ctx->has_parameters) {
+        xsql_db_query_params(ctx->db, sql, ctx->parameters,
+                             ctx->parameter_count, &qo, &res);
+    } else {
+        xsql_db_query_opts(ctx->db, sql, &qo, &res);
+    }
     if (!res) {
         out->success = false;
         xsqlc_str_set(&out->error, "out of memory");
@@ -619,10 +636,14 @@ static void db_script_exec(const char *sql, struct xsql_script_statement *out,
 int xsql_db_run_script(struct xsql_db *db, const char *script,
                        const xsql_script_opts *opts, xsql_script_result **out) {
     struct db_script_ctx ctx;
+    memset(&ctx, 0, sizeof(ctx));
     ctx.db = db;
     ctx.timeout_ms = opt_timeout_ms(opts);
     ctx.should_cancel = opt_should_cancel(opts);
     ctx.should_cancel_user = opt_should_cancel_user(opts);
+    ctx.has_parameters = opt_has_parameters(opts);
+    ctx.parameters = opt_parameters(opts);
+    ctx.parameter_count = opt_parameter_count(opts);
     return run_script_core(script, db_script_exec, &ctx, opts, out);
 }
 
@@ -732,6 +753,11 @@ bool xsql_script_statement_cell_is_null(const xsql_script_statement *s, size_t r
     return xsqlc_stmt_is_null_cell(s, row, col);
 }
 
+const xsql_statement_extensions *
+xsql_script_statement_extensions(const xsql_script_statement *s) {
+    return s ? s->extensions : NULL;
+}
+
 void xsql_script_result_free(xsql_script_result *r) {
     if (!r) {
         return;
@@ -786,8 +812,10 @@ static char *json_cell_text(const xsqlc_jval *cell, size_t *len,
     return xsqlc_strdup("");  // arrays/objects: not expected in a cell
 }
 
-static bool build_statement_from_json(struct xsql_script_statement *st,
-                                      const xsqlc_jval *js) {
+static int build_statement_from_json(struct xsql_script_statement *st,
+                                     const xsqlc_jval *js,
+                                     char **out_parse_error) {
+    if (out_parse_error) *out_parse_error = NULL;
     st->statement_index = xsqlc_json_size(xsqlc_json_member(js, "statement_index"), 0);
     st->success = xsqlc_json_bool(xsqlc_json_member(js, "success"), false);
     st->elapsed_ms = xsqlc_json_num(xsqlc_json_member(js, "elapsed_ms"), 0.0);
@@ -798,14 +826,14 @@ static bool build_statement_from_json(struct xsql_script_statement *st,
     if (xsqlc_json_is(err, XSQLC_JSTR)) {
         st->error = xsqlc_strdup(xsqlc_json_str(err));
         if (!st->error) {
-            return false;
+            return XSQL_NO_MEMORY;
         }
     }
     const xsqlc_jval *sql = xsqlc_json_member(js, "sql");
     if (xsqlc_json_is(sql, XSQLC_JSTR)) {
         st->sql = xsqlc_strdup(xsqlc_json_str(sql));
         if (!st->sql) {
-            return false;
+            return XSQL_NO_MEMORY;
         }
     }
     const xsqlc_jval *warnings = xsqlc_json_member(js, "warnings");
@@ -817,7 +845,44 @@ static bool build_statement_from_json(struct xsql_script_statement *st,
             }
             if (xsql_stmt_out_add_warning(st, xsqlc_json_str(warning)) !=
                 XSQL_OK) {
-                return false;
+                return XSQL_NO_MEMORY;
+            }
+        }
+    }
+
+    const xsqlc_jval *exts = xsqlc_json_member(js, "extensions");
+    if (exts) {
+        if (!xsqlc_json_is(exts, XSQLC_JOBJ)) {
+            if (out_parse_error) {
+                *out_parse_error = xsqlc_strdup(
+                    "json_to_script_result: statement extensions must be a JSON object");
+            }
+            return XSQL_ERROR;
+        }
+        if (exts->nmembers > 0) {
+            xsql_statement_extensions *bag = xsql_stmt_out_extensions(st);
+            if (!bag) {
+                return XSQL_NO_MEMORY;
+            }
+            for (size_t i = 0; i < exts->nmembers; ++i) {
+                char *ext_err = NULL;
+                int erc = xsqlc_statement_extensions_set_jval(
+                    bag, exts->keys[i], exts->vals[i], &ext_err);
+                if (erc != XSQL_OK) {
+                    if (erc == XSQL_NO_MEMORY) {
+                        xsqlc_free(ext_err);
+                        return XSQL_NO_MEMORY;
+                    }
+                    if (out_parse_error) {
+                        *out_parse_error = ext_err
+                            ? ext_err
+                            : xsqlc_strdup("json_to_script_result: invalid statement extensions");
+                    } else {
+                        xsqlc_free(ext_err);
+                    }
+                    return XSQL_ERROR;
+                }
+                xsqlc_free(ext_err);
             }
         }
     }
@@ -828,7 +893,7 @@ static bool build_statement_from_json(struct xsql_script_statement *st,
             const xsqlc_jval *c = cols->items[i];
             const char *name = xsqlc_json_is(c, XSQLC_JSTR) ? xsqlc_json_str(c) : "";
             if (xsql_stmt_out_add_column(st, name) != XSQL_OK) {
-                return false;
+                return XSQL_NO_MEMORY;
             }
         }
     }
@@ -850,7 +915,7 @@ static bool build_statement_from_json(struct xsql_script_statement *st,
                 xsqlc_free(lens);
                 xsqlc_free(nulls);
                 xsqlc_free(owned);
-                return false;
+                return XSQL_NO_MEMORY;
             }
             bool cell_ok = true;
             size_t built = 0;
@@ -881,11 +946,11 @@ static bool build_statement_from_json(struct xsql_script_statement *st,
             xsqlc_free(nulls);
             xsqlc_free(owned);
             if (!cell_ok) {
-                return false;
+                return XSQL_NO_MEMORY;
             }
         }
     }
-    return true;
+    return XSQL_OK;
 }
 
 int xsql_script_result_from_json(const char *json, xsql_script_result **out) {
@@ -952,10 +1017,32 @@ int xsql_script_result_from_json(const char *json, xsql_script_result **out) {
                 continue;
             }
             struct xsql_script_statement *st = &r->results[r->count];
-            if (!build_statement_from_json(st, js)) {
+            char *ext_err = NULL;
+            int brc = build_statement_from_json(st, js, &ext_err);
+            if (brc == XSQL_NO_MEMORY) {
+                xsqlc_stmt_dispose(st);
+                xsqlc_free(ext_err);
                 xsqlc_json_free(j);
                 xsql_script_result_free(r);
                 return XSQL_NO_MEMORY;
+            }
+            if (brc != XSQL_OK) {
+                xsqlc_stmt_dispose(st);
+                xsqlc_json_free(j);
+                xsql_script_result_free(r);
+                xsql_script_result *fail =
+                    (xsql_script_result *)xsqlc_malloc(sizeof(*fail));
+                if (!fail) {
+                    xsqlc_free(ext_err);
+                    return XSQL_NO_MEMORY;
+                }
+                memset(fail, 0, sizeof(*fail));
+                fail->success = false;
+                fail->parse_error = ext_err
+                    ? ext_err
+                    : xsqlc_strdup("json_to_script_result: invalid statement extensions");
+                *out = fail;
+                return XSQL_OK;
             }
             r->count++;
         }

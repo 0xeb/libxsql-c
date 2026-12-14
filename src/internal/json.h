@@ -32,7 +32,7 @@
 void xsqlc_json_append_string(xsqlc_strbuf *sb, const char *s, size_t n);
 
 // Append `v` as a JSON number. A whole (finite) value is emitted as a bare
-// integer (no ".0"); otherwise the default %g form.
+// integer (no ".0"); otherwise %.17g for round-trip binary64 precision.
 void xsqlc_json_append_number(xsqlc_strbuf *sb, double v);
 
 // ---------------------------------------------------------------------------
@@ -63,6 +63,8 @@ struct xsqlc_jval {
     // reader is unaffected.
     bool        is_int;    // XSQLC_JNUM: i64 is exact
     int64_t     i64;       // XSQLC_JNUM and is_int
+    bool        is_uint;   // XSQLC_JNUM: unsigned value > INT64_MAX in u64
+    uint64_t    u64;       // XSQLC_JNUM and is_uint
     char       *str;       // XSQLC_JSTR (decoded; xsqlc heap)
     size_t      strlen;    // byte length of str (embedded-NUL safe)
 

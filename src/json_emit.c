@@ -49,14 +49,18 @@ void xsqlc_json_append_string(xsqlc_strbuf *sb, const char *s, size_t n) {
 }
 
 void xsqlc_json_append_number(xsqlc_strbuf *sb, double v) {
-    // Whole-number values serialize as bare integers (no ".0"); everything else
-    // uses the default %g form, matching std::ostringstream << double. The
-    // isfinite guard avoids UB in the (double)(long long) cast for the non-finite
-    // inputs that never occur for real elapsed_ms values but would trap ASan/UBSan.
-    if (isfinite(v) && v == (double)(long long)v) {
+    // Non-finite doubles are not valid JSON numbers; emit null.
+    if (!isfinite(v)) {
+        xsqlc_sb_append_len(sb, "null", 4);
+        return;
+    }
+    // Whole-number values within exact IEEE-754 integer range serialize as bare
+    // integers without UB in (long long) cast.
+    if (v >= -9007199254740992.0 && v <= 9007199254740992.0 &&
+        trunc(v) == v) {
         xsqlc_sb_append_i64(sb, (long long)v);
     } else {
-        xsqlc_sb_printf(sb, "%g", v);
+        xsqlc_sb_printf(sb, "%.17g", v);
     }
 }
 
@@ -337,8 +341,10 @@ static xsqlc_jval *jparse_number(jcursor *c) {
             char              *uendp = NULL;
             unsigned long long u     = strtoull(tmp, &uendp, 10);
             if (errno == 0 && uendp && *uendp == '\0') {
-                v->is_int = true;
-                v->i64    = (int64_t)(uint64_t)u;
+                v->is_int  = true;
+                v->i64     = (int64_t)(uint64_t)u;
+                v->is_uint = true;
+                v->u64     = (uint64_t)u;
             }
         }
     }
@@ -570,7 +576,13 @@ void xsqlc_json_dump(const xsqlc_jval *v, xsqlc_strbuf *sb) {
             }
             break;
         case XSQLC_JNUM:
-            xsqlc_json_append_number(sb, v->num);
+            if (v->is_uint) {
+                xsqlc_sb_printf(sb, "%llu", (unsigned long long)v->u64);
+            } else if (v->is_int) {
+                xsqlc_sb_append_i64(sb, (long long)v->i64);
+            } else {
+                xsqlc_json_append_number(sb, v->num);
+            }
             break;
         case XSQLC_JSTR:
             xsqlc_json_append_string(sb, v->str ? v->str : "", v->strlen);
