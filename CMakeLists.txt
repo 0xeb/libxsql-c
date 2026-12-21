@@ -11,7 +11,7 @@ cmake_minimum_required(VERSION 3.20)
 # Enable CMAKE_MSVC_RUNTIME_LIBRARY support (required for e.g. IDA SDK /MT hosts).
 cmake_policy(SET CMP0091 NEW)
 
-project(libxsqlc VERSION 0.0.4 LANGUAGES C)
+project(libxsqlc VERSION 0.0.5 LANGUAGES C)
 
 # Detect standalone vs. embedded (vendored subdirectory / larger project).
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
@@ -170,6 +170,7 @@ if(XSQLC_WITH_THINCLIENT)
         src/thinclient/merge_patch.c
         src/thinclient/banner.c
         src/thinclient/clipboard.c
+        src/thinclient/url_host.c
         src/internal/thread_shim.c
     )
     target_link_libraries(xsqlc PRIVATE civetweb)

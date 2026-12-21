@@ -26,7 +26,7 @@
 #endif
 
 #include "libxsqlc/http_server.h"
-#include "libxsqlc/clipboard.h"
+#include "libxsqlc/url_host.h"
 
 #include "thinclient/http_internal.h"
 #ifdef XSQLC_HAS_GZIP

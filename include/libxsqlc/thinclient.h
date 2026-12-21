@@ -5,7 +5,7 @@
 // See LICENSE.
 //
 // thinclient.h — umbrella header pulling in the whole thin-client surface (HTTP
-// server + client, CLI parsing, clipboard helpers). Each sub-header is
+// server + client, CLI parsing, URL hosts, clipboard copy). Each sub-header is
 // self-contained and
 // feature-gates itself on XSQL_HAS_THINCLIENT, so this compiles either way.
 
@@ -16,6 +16,7 @@
 #include <libxsqlc/http_client.h>
 #include <libxsqlc/thinclient_cli.h>
 #include <libxsqlc/thinclient_json.h>
+#include <libxsqlc/url_host.h>
 #include <libxsqlc/clipboard.h>
 
 #endif // XSQLC_THINCLIENT_H

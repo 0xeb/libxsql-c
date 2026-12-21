@@ -8,7 +8,7 @@
 // client API. Response bodies are heap strings owned by the library.
 
 #include "libxsqlc/http_client.h"
-#include "libxsqlc/clipboard.h"
+#include "libxsqlc/url_host.h"
 
 #include "internal/internal.h"
 #include "internal/strbuf.h"

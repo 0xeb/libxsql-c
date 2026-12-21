@@ -438,9 +438,10 @@ vendored civetweb (MIT); no transport type appears in any public header.
   `shutdown` / `ping` (response bodies are heap strings freed with `xsql_free`).
 - **`thinclient_cli.h`** — `xsql_parse_cli_args` for direct / serve / client
   command-line front-ends.
-- **`clipboard.h`** — host/URL normalization, HTTP/MCP clipboard payload
-  builders, server-output parsing (including the `extract_http`/`mcp_start_endpoint`
-  composites), and a clipboard copy (Windows + macOS `pbcopy`; no-op elsewhere).
+- **`url_host.h`** — render a bind address as a URL host (empty => 127.0.0.1,
+  IPv6 bracketed, wildcard binds mapped to a dialable loopback).
+- **`clipboard.h`** — a clipboard copy (Windows + macOS `pbcopy`; no-op
+  elsewhere) with a test override.
 - **`thinclient_json.h`** — small JSON response builders (`xsql_json_escape`,
   `xsql_make_error_json`, `xsql_make_success_json`, `xsql_make_status_json`).
 - Server-info banners `xsql_format_http_info` / `xsql_format_http_status`, and a
