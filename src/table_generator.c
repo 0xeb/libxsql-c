@@ -766,8 +766,17 @@ static int generator_best_index(sqlite3_vtab *pVtab, sqlite3_index_info *info) {
 
     // Full scan.
     info->idxNum = GEN_FILTER_NONE;
-    info->estimatedCost = (double)est;
-    info->estimatedRows = (sqlite3_int64)est;
+    if (def->full_scan_error) {
+        // The table refuses a full scan, so this plan can only fail: priced like
+        // a missing required constraint, SQLite picks it last and a join feeds
+        // the table its constraint from another table. Alone in a query it is
+        // still the only plan and the refusal stands.
+        info->estimatedCost = 1e9;
+        info->estimatedRows = 1;
+    } else {
+        info->estimatedCost = (double)est;
+        info->estimatedRows = (sqlite3_int64)est;
+    }
     // Carry colUsed to xFilter via idxStr (like the cached table) so a projection-aware
     // generator can skip expensive unused columns. Only the GEN_FILTER_NONE plan reaches
     // xFilter's full-scan branch and uses idxStr (every filter plan returned
